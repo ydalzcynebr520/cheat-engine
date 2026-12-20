@@ -1,0 +1,105 @@
+name: Build Cheat Engine (EvoDrv Edition)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master ]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'ci/**'
+      - 'evodrv/**'
+      - 'Cheat Engine/bin/autorun/evodrv.lua'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: evo-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-win64:
+    name: Cheat Engine x64 + EvoDrv plugin + clean package
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache Lazarus 2.2.2 (FPC 3.2.2 win64)
+        id: lazarus-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lazarus
+          key: lazarus-2.2.2-fpc-3.2.2-win64-v1
+
+      - name: Install Lazarus 2.2.2
+        if: steps.lazarus-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://sourceforge.net/projects/lazarus/files/Lazarus%20Windows%2064%20bits/Lazarus%202.2.2/lazarus-2.2.2-fpc-3.2.2-win64.exe/download'
+          $out = Join-Path $env:RUNNER_TEMP 'lazarus-2.2.2-fpc-3.2.2-win64.exe'
+          Write-Host "Downloading $url"
+          curl.exe -L --fail --retry 5 --retry-delay 5 --output $out $url
+          $len = (Get-Item -LiteralPath $out).Length
+          Write-Host "Installer size: $([math]::Round($len / 1MB, 1)) MB"
+          if ($len -lt 50MB) { throw "Lazarus installer too small ($len bytes), download failed?" }
+          $p = Start-Process -FilePath $out -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/DIR=C:\lazarus' -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Lazarus installer exited with code $($p.ExitCode)" }
+          if (-not (Test-Path -LiteralPath 'C:\lazarus\lazbuild.exe')) { throw 'lazbuild.exe not found after install' }
+
+      - name: Show toolchain versions
+        shell: pwsh
+        run: |
+          & 'C:\lazarus\lazbuild.exe' --version
+          $fpc = Get-ChildItem -Path 'C:\lazarus\fpc' -Recurse -Filter 'fpc.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($fpc) { & $fpc.FullName -iV } else { Write-Host 'fpc.exe not found under C:\lazarus\fpc' }
+
+      - name: Build Cheat Engine (Release 64-Bit)
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'lazbuild.log'
+          & 'C:\lazarus\lazbuild.exe' --bm='Release 64-Bit' 'Cheat Engine\cheatengine.lpi' *> $log
+          $code = $LASTEXITCODE
+          Get-Content -LiteralPath $log -Tail 150
+          if ($code -ne 0) { throw "lazbuild failed with exit code $code" }
+          $exe = 'Cheat Engine\bin\cheatengine-x86_64.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Build output missing: $exe" }
+          Get-Item -LiteralPath $exe | Select-Object FullName, Length, LastWriteTime | Format-List
+
+      - name: Build EvoDrv plugin (MSVC x64)
+        shell: cmd
+        run: ci\build_plugin.cmd
+
+      - name: Package clean distribution
+        shell: pwsh
+        run: ./ci/package_dist.ps1
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CheatEngine-Evo-win64
+          path: dist/CheatEngine-Evo-win64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'dist\CheatEngine-Evo-win64.zip'
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeMB = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 2)
+          $tag = 'evo-' + (Get-Date -Format 'yyyyMMdd') + '-r${{ github.run_number }}'
+          $notes = (Get-Content -LiteralPath 'ci\RELEASE_NOTES.md' -Raw).TrimEnd()
+          $notes += "`n`n---`n- 构建标签: $tag`n- 提交: ${{ github.sha }}`n- 压缩包大小: $sizeMB MB`n- SHA256: $sha`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
+          gh release create $tag $zip --title "Cheat Engine EvoDrv 定制版 $tag" --notes-file $notesFile --target "$env:GITHUB_SHA"
+          Write-Host "::notice title=Release::https://github.com/${{ github.repository }}/releases/tag/$tag"
+          Write-Host "::notice title=SHA256::$sha"
