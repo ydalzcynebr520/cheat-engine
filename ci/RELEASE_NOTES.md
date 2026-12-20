@@ -1,47 +1,38 @@
-# Cheat Engine EvoDrv 定制版（Windows x64）
+# BlackCat EvoDrv 定制版（Windows x64 · 简体中文）
 
-由 GitHub Actions 自动云编译的 Cheat Engine 精简定制版（源码基线：upstream `cheat-engine/cheat-engine` master）。
+由 GitHub Actions 自动云编译的 BlackCat 精简定制版（源码基线：upstream `cheat-engine/cheat-engine` master，构建前由 `ci/brand_patch.ps1` 完成品牌化）。
 
 ## 这个包包含什么
 
-- `cheatengine-x86_64.exe`：Cheat Engine 64 位主程序（Lazarus 2.2.2 / FPC 3.2.2，Release 64-Bit 优化构建）
+- `blackcat.exe`：BlackCat 64 位主程序（Lazarus 2.2.2 / FPC 3.2.2，Release 64-Bit 优化构建）
+  - 窗口标题、关于信息、版本资源（CompanyName / FileDescription / ProductName / OriginalFilename）、应用清单均已替换为 BlackCat
+  - 使用全新生成的黑猫多尺寸应用图标（16–256px）
 - `lua53-64.dll`：Lua 5.3 运行时
-- `plugins\evodrv.dll` + `autorun\evodrv.lua`：**EvoDrv 驱动接口桥**（CE 插件 + 自动加载脚本）
-- `win64\`：`dbghelp.dll`、`sqlite3.dll`、`symsrv.dll`（符号解析 / 指针扫描所需）
-- `include\`：`{$c}` C 代码块头文件（SpeedhackV3 依赖）
-- `autorun\`：仅保留常用功能脚本（自动保存、会话保存、Speedhack v3、伪代码视图、Lua 符号等）
-- `languages\`：简体中文 / 繁体中文 + `language.ini`（跟随系统语言）
-- `EVODRV_INTERFACE.md`：驱动接口协议草案与 Lua API 文档
+- `plugins\evodrv.dll` + `autorun\evodrv.lua`：**EvoDrv / Veil 驱动接口桥**（CE 插件 + 自动加载脚本）
+- `win64\`：`dbghelp.dll`、`sqlite3.dll`、`symsrv.dll`、`symsrv.yes`（符号解析 / SQLite 所需）
+- `clibs64\lfs.dll`：autorun 脚本依赖的 Lua 文件系统库
+- `include\`：仅保留 SpeedhackV3 / celib 所需的 6 个头文件（`stdint.h`、`stddef.h`、`stdarg.h`、`vadefs.h`、`_mingw.h`、`celib.h`）
+- `autorun\`：仅保留常用脚本（自动保存、会话保存、Speedhack v3、驱动桥接 `evodrv.lua`、celib、少量辅助脚本）
+- `languages\`：**仅简体中文**（`language.ini` 强制 `PreferedLanguage=zh_CN`，`zh_CN\` 内含 `blackcat*.po`、`lclstrconsts.po`、`SaveSessions.po`）
+- `docs\EVODRV_INTERFACE.md`：驱动接口协议与 Lua API 文档
 
-## 已精简掉的内容
+## 已精简 / 去品牌特征的内容
 
-- 32 位主程序、AVX2 变体、`win32\`、`clibs32\`、`lua53-32.dll`
-- DirectX 覆盖层 Hook（`CED3D9/10/11Hook*.dll`、`d3dhook*.dll`，修改器生成器的 D3D 叠加）
-- `libmikmod*.dll`（修改器背景音乐）、`libipt-*.dll`（Intel PT / Ultimap2）
-- 修改器生成器模板（`standalonephase1.dat`、`tiny.dat`）
-- `lua_extra\`（独立 lua/luac 开发工具）、`win64\old\`（旧版 dbghelp）
-- Java / .NET / Mono 数据收集脚本及其资源（`java*.lua`、`dotnet*.lua`、`monoscript.lua` 等）
-- CEShare 在线脚本、AndTools（安卓工具）、BabyCE、BigEndian、Emurpm、Ultimap2、PatchScan、ModuleListScan、SplitScan、Affinity、CPUID、LuaHook、版本检查（联网更新提示）
-- 除中文以外的语言包（de_DE / fr_FR / it_IT / ru_RU）
+- 移除 32 位主程序、AVX2 变体、`win32\`、`clibs32\`、`lua53-32.dll`
+- 移除 DirectX 覆盖层 Hook、`libmikmod*.dll`、`libipt-*.dll`、修改器生成器模板、`lua_extra\`、`win64\old\`
+- 移除 `celua.txt`、重复的根级 `.po`、未使用的 80+ 个 C 头文件
+- 移除 Java / .NET / Mono / CEShare / AndTools / BabyCE / BigEndian / Emurpm / Ultimap2 / PatchScan / ModuleListScan / SplitScan / Affinity / CPUID / LuaHook / 版本检查 / 伪代码视图脚本及其翻译
+- 仅保留简体中文，移除繁体中文和其它语言包
+- 源码与翻译中的 `Cheat Engine` / `cheat engine` / `Dark Byte` / `cheatengine.org` 等品牌字符串、可执行文件名与翻译文件名均替换为 BlackCat（保留内部 API 标识符与文件格式签名以确保功能正常）
+- 说明：以上属于文本/资源层面的品牌特征清理，可降低字符串特征误报，但无法保证对所有行为型杀软“免杀”
 
-## 驱动接口（EvoDrv）
+## 驱动接口（EvoDrv / Veil）
 
-驱动本身由用户自行实现。CE 侧已预留完整桥接层：
+驱动本身由用户自行实现/加载。BlackCat 侧已内置完整桥接层：
 
-- 协议头：`evodrv_protocol.h`（设备名 `\\.\EvoDrv`，IOCTL 号、请求/响应结构体、能力位、保护标志位）
+- 协议头：`evodrv/evodrv_protocol.h` + `evodrv/veil_protocol/`（真实 Veil 协议）
 - 插件：`plugins\evodrv.dll`（导出 `evoDrv*` 系列 Lua 函数）
-- 脚本：`autorun\evodrv.lua`（自动加载插件并提供 `evodrv.*` 封装）
+- 脚本：`autorun\evodrv.lua`（自动加载插件并提供 `evodrv.*` / `veil.*` 封装）
+- 文档：`docs\EVODRV_INTERFACE.md`（设备发现、IOCTL 映射、Lua API、调试保护等）
 
-在 CE 的 Lua 控制台中可以这样用（驱动未安装时 `evodrv.available == false`，不会报错）：
-
-```lua
-print(evodrv.status())
-evodrv.attach(getOpenedProcessID())
-local b = evodrv.readBytes(0x140000000, 16)
-evodrv.writeBytes(0x140000000, string.char(0x90, 0x90))
-print(evodrv.queryRegion(0x140000000).size)
-evodrv.protect("hide_process,anti_attach")
-evodrv.detach()
-```
-
-> 当前协议仍是 **DRAFT 占位版**：拿到驱动接口文档后，只需更新 `evodrv/evodrv_protocol.h`（必要时改 `evodrv/evodrv_plugin.c` 的封包）并推送，Actions 会自动重新构建发布。
+在 BlackCat 的 Lua 控制台中可直接使用 `evodrv.*`（驱动未安装时 `evodrv.available == false`，不会报错）。详细函数与实时协议同步方式见包内 `docs\EVODRV_INTERFACE.md`。

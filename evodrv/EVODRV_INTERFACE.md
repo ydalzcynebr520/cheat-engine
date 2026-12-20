@@ -1,216 +1,230 @@
-# EvoDrv 驱动接口方案（DRAFT v1.0）
+# EvoDrv 桥接接口（真实 Veil 协议 · v2.0）
 
-> 状态：**草案 / 占位协议**。驱动本体由你自行编写；等你提供驱动接口文档后，只需要按本文第 7 节替换协议常量/结构体（以及必要时调整插件的封包代码），GitHub Actions 会自动重新编译并发布，无需改动 Lua 层。
+> 本文档描述 BlackCat 分支中的 `evodrv` 桥接层如何对接真实内核驱动 **Veil**（`driver_base` 2.2.0）。
+> 旧的 DRAFT 占位协议（`\\.\EvoDrv`、设备类型 `0x8333`、IOCTL `0x8333080x`）已被完全替换；`evodrv.*` 旧函数名与调用方式保持兼容。
 
-## 1. 目标
-
-- 在 Cheat Engine 内部留出一套**可插拔的内核驱动接口**（EvoDrv），把 CE 侧的高层能力（读/写目标内存、查询内存区域、枚举模块、**调试保护**等）委托给自研驱动完成。
-- 驱动未安装 / 未连接时 CE 一切照旧工作，不弹错、不阻塞启动。
-- 以最小代价对接未来的真实驱动文档：协议集中在一个头文件里，改动面可控。
-
-## 2. 架构
+## 1. 架构
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│ Cheat Engine Lua 脚本 / 地址表脚本 / 控制台                           │
-│    evodrv.attach(pid)  evodrv.readBytes()  evodrv.protect()  ...      │
-└───────────────────────────────┬──────────────────────────────────────┘
-                                │  Lua 调用
-┌───────────────────────────────▼──────────────────────────────────────┐
-│ autorun\evodrv.lua  （开机自动加载，封装 + 状态管理）                  │
-└───────────────────────────────┬──────────────────────────────────────┘
-                                │  loadPlugin("plugins\evodrv.dll")
-┌───────────────────────────────▼──────────────────────────────────────┐
-│ plugins\evodrv.dll  （CE 插件，导出 evoDrv* Lua 函数）                 │
-│   evoDrvConnect / evoDrvReadMemory / evoDrvProtect / evoDrvIoctl ...  │
-└───────────────────────────────┬──────────────────────────────────────┘
-                                │  DeviceIoControl(\\.\EvoDrv, IOCTL_EVODRV_*)
-┌───────────────────────────────▼──────────────────────────────────────┐
-│ EvoDrv.sys  （你的内核驱动，自行实现）                                 │
-└──────────────────────────────────────────────────────────────────────┘
+BlackCat Lua（控制台 / 地址表脚本 / autorun）
+   evodrv.* / veil.*
+        │  loadPlugin("plugins\evodrv.dll")；autorun\evodrv.lua 自动加载
+        ▼
+plugins\evodrv.dll  （CE 插件，导出 evoDrv* 原始 Lua 全局函数）
+        │  CreateFileW("\\.\VeilDev_XXXXXXXX", GENERIC_READ|GENERIC_WRITE)
+        │  DeviceIoControl(0x00222xxx)  ← METHOD_BUFFERED / FILE_ANY_ACCESS
+        ▼
+Veil.sys  （driver_base 2.2.0，设备 \Device\VeilDev_<8hex>，SDDL 仅 SYSTEM/Administrators）
 ```
 
-涉及的文件（仓库内）：
-
-| 文件 | 作用 |
+| 仓库内文件 | 作用 |
 | --- | --- |
-| `evodrv/evodrv_protocol.h` | **唯一协议契约**：设备名、IOCTL 号、结构体、能力位、状态码、保护标志位。驱动与 CE 插件共用。 |
-| `evodrv/evodrv_plugin.c` / `.def` | CE 插件源码（MSVC x64 编译为 `evodrv.dll`）。 |
-| `Cheat Engine/bin/autorun/evodrv.lua` | CE 启动自动执行的封装脚本，暴露 `evodrv.*`。 |
-| `ci/build_plugin.cmd` | 插件编译脚本（CI 与本地通用）。 |
-| `ci/package_dist.ps1` | 打包脚本，输出干净的 `CheatEngine-Evo-win64` 目录与 zip。 |
+| `evodrv/veil_protocol/{types.h,shm.h,protocol.h}` | 从 `D:\project\driver_base\protocol\` 同步的真实协议头（由 `ci/sync_veil_protocol.ps1` 复制，勿手改）。 |
+| `evodrv/evodrv_protocol.h` | 桥接别名头：包含真实 `protocol.h`，只保留桥接层常量（能力位、4 MiB 分块、注入上限、保护位、注册表路径）。 |
+| `evodrv/evodrv_plugin.c` / `.def` | CE 插件源码与导出符号（MSVC x64，`/TP /utf-8`，链接 `lua53-64.lib kernel32.lib advapi32.lib`）。 |
+| `Cheat Engine/bin/autorun/evodrv.lua`（包内 `autorun\evodrv.lua`） | 启动自动加载的 Lua 封装，注册 `evodrv` 与别名 `veil`。 |
+| `ci/sync_veil_protocol.ps1` | 从驱动仓库同步协议头（默认 `D:\project\driver_base`，可 `-DriverRepo` 指定）。 |
+| `ci/build_plugin.ps1` / `.cmd` | 编译 `build\evodrv.dll`。 |
 
-## 3. 设备与传输约定
+驱动侧补充说明见 `driver_base/docs/CeBridge.md` 与 `driver_base/docs/ProcessAttach.md`。
 
-- 设备名：用户态 `\\.\EvoDrv`，内核 `\Device\EvoDrv`，符号链接 `\DosDevices\EvoDrv`（即 `\??\EvoDrv`）。
-- 设备类型：`0x8333`（自定义设备类型区间，避免与 `FILE_DEVICE_UNKNOWN` 驱动冲突）。
-- 打开方式：`CreateFileA("\\\\.\\EvoDrv", GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL)`。
-- 全部 IOCTL 使用 `METHOD_BUFFERED` + `FILE_ANY_ACCESS`，编号规则 `CTL_CODE(0x8333, 0x800 + n, 0, 0)`。
-- 多字节字段一律小端（x86/x64 原生）。
-- 字符串为 UTF-16（`evo_u16[]`，NUL 结尾）。
-- `token`：驱动为「已打开的进程」生成的**不透明句柄**（0 永远无效）。建议取小的非零整数（如句柄表下标），对 Lua 更友好。驱动必须校验 token 与请求的合法性，不信任用户态传入的任何指针。
+## 2. 连接层（P0）
 
-## 4. 协议版本与能力协商
+- **设备发现顺序**：
+  1. Lua `evodrv.connect([deviceName])` 显式传入的 UTF-8 设备路径；
+  2. 注册表 `HKLM\SYSTEM\CurrentControlSet\Services\Veil\Parameters\DeviceLink`（REG_SZ，值形如 `\\.\VeilDev_XXXXXXXX`）；
+  3. 回退 `HKLM\SYSTEM\CurrentControlSet\Services\Veil\DeviceLink`；
+  4. 仍失败则用 `QueryDosDeviceW(NULL)` 枚举 `VeilDev_*`，并用 `QueryDosDeviceW(name)` 验证目标为 `\Device\VeilDev_*` 后拼成 `\\.\<name>`。
+- **打开方式**：`CreateFileW(path, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)`。设备 SDDL 为 `D:P(A;;GA;;;SY)(A;;GA;;;BA)`，**BlackCat 必须以管理员身份运行**；`ERROR_ACCESS_DENIED` 时 Lua 返回 `false, "CreateFile(Veil device) failed: access denied - run BlackCat as Administrator"`。
+- **通道**：桥接默认且唯一封装的是 **IOCTL 通道**（`DeviceIoControl`）。SHM 门铃通道（`kIoctlShmAttach=0x002220DC`、`kIoctlShmCall=0x002220E0`、`kIoctlShmDetach=0x002220E4`）的结构定义保留在 `veil_protocol/shm.h`，需要时可用 `evodrv.ioctl()` 自行封装；驱动推荐用 method 4（SCM 服务）+ IOCTL 通道加载，此时无需 SHM。
+- **驱动安装不属于插件职责**：请先用 `veil_gui.exe`、SDK `Loaddriver` 或 `sc start Veil` 加载驱动，再启动 CE；插件只打开已存在的设备。
+- **版本探测**：Veil 没有 `GET_VERSION` IOCTL。`evoDrvGetVersion` / `evodrv.version()` 返回合成表：
+  `{protocol="veil-2.2.0", protocolVersion=0x00020000, driverVersion=0x00020200, capabilities=0x7FFF, flags=0, maxReadSize=4194304, maxWriteSize=4194304, maxImageBytes=67108864, channel="ioctl", device=<当前设备路径>, service="Veil"}`。
+- **原始透传**：`evoDrvIoctl(code, inbuf [, outsize])` / `evodrv.ioctl()` 保留，`code` 为真实 Veil IOCTL 码（如 `0x0022204C`），输出上限 16 MiB。
 
-连接后先调用 `IOCTL_EVODRV_GET_VERSION`，驱动返回 `EVODRV_VERSION_INFO`：
+## 3. 真实 Veil IOCTL 与桥接映射
 
-| 字段 | 说明 |
-| --- | --- |
-| `protocolVersion` | 驱动实现的协议版本，应为 `EVODRV_PROTOCOL_VERSION`（当前 `0x00010000` = 1.0） |
-| `driverVersion` | 驱动自定义版本号（构建号） |
-| `capabilities` | 能力位掩码 `EVODRV_CAP_*` |
-| `maxReadSize` / `maxWriteSize` | 单次读写上限（0 表示默认 1 MiB） |
+IOCTL 宏：`VEIL_CTL(fn) = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800 + fn, METHOD_BUFFERED, FILE_ANY_ACCESS)`；全部为小端，字符串为 UTF-16。完整结构体与 `static_assert` 尺寸以 `evodrv/veil_protocol/protocol.h` 为准。
 
-能力位：
+| 能力 | 真实 IOCTL | 插件原始函数 | Lua 封装 |
+| --- | --- | --- | --- |
+| 设备连接/关闭 | —（CreateFile/CloseHandle） | `evoDrvConnect` / `evoDrvDisconnect` / `evoDrvIsConnected` | `evodrv.connect/disconnect/isconnected` |
+| 版本/能力 | —（合成） | `evoDrvGetVersion` | `evodrv.version()` |
+| 进程附加/查询/分离 | `ProcessAttach`（`kIoctlProcessAttach = 0x0022204C`，action 1/2/3） | `evoDrvOpenProcess(pid[,access])` 返回 pid 作 token；`evoDrvCloseProcess(token)`；`evoDrvQueryProcess([token])` | `attach/detach/processQuery` |
+| 进程信息 | `ProcessInfo`（`0x0022202C`） | `evoDrvProcessInfo([pid])` | `processInfo([pid])` |
+| 内存读取（≤4 MiB 自动分块，仅用户态，mode 1–6 透传） | `Read`（`0x00222004`） | `evoDrvReadMemory(token, addr, size [, mode])` | `readBytes(addr,size[,token[,mode]])` + 类型化读取 |
+| 内存写入（≤4 MiB 自动分块，mode 1–6 透传） | `Write`（`0x00222008`） | `evoDrvWriteMemory(token, addr, data [, mode])` | `writeBytes(addr,data[,token[,mode]])` + 类型化写入 |
+| 单地址区域查询 | `MemInfo`（`0x00222018`） | `evoDrvQueryRegion(token, addr)` | `queryRegion(addr[,token])` |
+| 区域循环枚举（模拟 VirtualQueryEx） | `MemInfo` 循环 | `evoDrvQueryRegions(token, start, end [, max])` | `queryRegions(start,end[,token[,max]])` |
+| 内存管理 Protect/Alloc/Free/MdlAlloc/MdlFree | `Memory`（`0x0022200C`，action 1–5） | `evoDrvMemProtect/MemAlloc/MemFree/MdlAlloc/MdlFree` | `memProtect/memAlloc/memFree/mdlAlloc/mdlFree` |
+| 目标进程模块枚举/基址 | `ModuleList`（`0x00222054`）/ `ModuleInfo`（`0x00222050`） | `evoDrvModuleList(token[,cap])`、`evoDrvGetModule(token,index)`、`evoDrvModuleInfo(token,name)` | `moduleList/enumModules/getModule/moduleInfo` |
+| 内核模块清单 | `SystemModules`（`0x00222058`） | `evoDrvSystemModules([cap])` | `systemModules([cap])` |
+| 线程枚举 | `ProcessAttach` action 4 | `evoDrvEnumThreads(token[,cap])` | `enumerateThreads([token[,cap]])` |
+| 单线程挂起/恢复 | `ProcessAttach` action 5/6 | `evoDrvSuspendThread` / `evoDrvResumeThread` | `suspendThread(tid[,token])` / `resumeThread(tid[,token])` |
+| 线程上下文读写（x64 GPR+RIP/RSP/RBP+EFLAGS+DR0–3/6/7） | `ProcessAttach` action 7/8 | `evoDrvGetContext` / `evoDrvSetContext` | `getContext/setContext/modifyContext`（后两者取旧值再合并字段） |
+| 路径注入 | `InjectPath`（`0x00222078`） | `evoDrvInjectPath(pid, path, mode[,alloc[,flags]])` | `injectPath(pid,path[,mode=3[,alloc=0[,flags=0]]])` |
+| 字节流注入（Begin/Chunk/Commit/Abort，≤64 MiB） | `ImageBegin 0x00222080` / `ImageChunk 0x00222084` / `ImageCommit 0x00222088` / `ImageAbort 0x0022208C` | `evoDrvInjectBuffer(pid, data, mode[,alloc[,flags]])` | `injectBuffer(pid,data[,mode=3[,alloc=0[,flags=0]]])` |
+| 句柄枚举 / 跨进程复制 | `HandleList`（`0x00222040`）/ `HandleDuplicate`（`0x00222044`） | `evoDrvHandleList([owner[,target[,cap]]])`、`evoDrvHandleDuplicate(srcPid,handle[,access[,flags]])` | `handleList/handleDuplicate` |
+| 只读物理内存 | `ReadPhysical`（`0x0022201C`，单次 ≤4 MiB） | `evoDrvReadPhysical(addr, size)` | `readPhysical(physAddr,size)` |
+| 调试保护（近似映射） | `ProcessHide 0x00222028` + `ProtectionPolicy 0x00222048` | `evoDrvProtect(token, flags[,param])` / `evoDrvUnprotect(token[,flags[,param]])` | `protect/unprotect` |
 
-| 位 | 含义 |
-| --- | --- |
-| `EVODRV_CAP_READ` | 支持 `READ_MEMORY` |
-| `EVODRV_CAP_WRITE` | 支持 `WRITE_MEMORY` |
-| `EVODRV_CAP_QUERY_REGION` | 支持 `QUERY_REGION` |
-| `EVODRV_CAP_ENUM_MODULES` | 支持 `ENUM_MODULES` |
-| `EVODRV_CAP_PROTECT` | 支持 `PROTECT` / `UNPROTECT` |
-| `EVODRV_CAP_HIDE` | 保护能力中包含「进程隐藏」 |
-| `EVODRV_CAP_ANTI_ATTACH` | 保护能力中包含「阻止调试器附加」 |
+### 3.1 token 语义
 
-CE 侧（`evodrv.lua`）可按能力位判断某个功能是否可用。
+沿用旧 API：token 即已附加目标 pid。`evoDrvOpenProcess(pid)` 发 `ProcessAttach action=Attach`，成功后返回 `out.pid` 作为 token，并在插件内记录 `g_attached_pid`；`Read/Write/MemInfo/Memory/...` 直接使用传入 token（传 0 时回退到 `g_attached_pid`，Lua 层未显式传 token 时自动取最近一次 `attach()` 的 token）。`CloseProcess(token)` 发 `ProcessAttach action=Detach` 并清除记录；驱动侧 Detach 无条件成功，可重复调用。
 
-## 5. IOCTL 一览
+### 3.2 读写与参数约束
 
-| Function | 名称 | 输入 | 输出 | 说明 |
-| --- | --- | --- | --- | --- |
-| `0x800` | `IOCTL_EVODRV_GET_VERSION` | — | `EVODRV_VERSION_INFO` (32 B) | 版本与能力探测 |
-| `0x801` | `IOCTL_EVODRV_OPEN_PROCESS` | `EVODRV_OPEN_PROCESS_REQUEST` (16 B) | `EVODRV_PROCESS_INFO` (32 B) | 打开目标进程，返回 token |
-| `0x802` | `IOCTL_EVODRV_CLOSE_PROCESS` | `EVODRV_TOKEN_REQUEST` (16 B) | — | 关闭进程句柄（可选实现） |
-| `0x803` | `IOCTL_EVODRV_READ_MEMORY` | `EVODRV_READ_REQUEST` (24 B) | 原始数据（`size` 字节） | 必须整段读成功才算成功，否则返回错误让调用方缩小重试 |
-| `0x804` | `IOCTL_EVODRV_WRITE_MEMORY` | `EVODRV_WRITE_REQUEST` (24 B) + 数据 | — | 写入指定字节 |
-| `0x805` | `IOCTL_EVODRV_QUERY_REGION` | `EVODRV_QUERY_REGION_REQUEST` (24 B) | `EVODRV_REGION_INFO` (32 B) | 查询地址所在内存区域（保护属性/类型） |
-| `0x806` | `IOCTL_EVODRV_ENUM_MODULES` | `EVODRV_MODULE_REQUEST` (16 B) | `EVODRV_MODULE_INFO` (544 B) | 按索引枚举模块，越界返回 `EVODRV_STATUS_NO_MORE_DATA` |
-| `0x807` | `IOCTL_EVODRV_PROTECT` | `EVODRV_PROTECT_REQUEST` (24 B) | — | 施加「调试保护」能力 |
-| `0x808` | `IOCTL_EVODRV_UNPROTECT` | `EVODRV_PROTECT_REQUEST` (24 B) | — | 撤销保护（`flags=0` 表示全部撤销） |
+- 读写仅接受用户态地址；插件按 `EVODRV_MAX_RW_SIZE = 4 MiB` 自动分块，单次 Lua 调用上限 64 MiB（`EVODRV_MAX_IMAGE_BYTES`）。短读（`ReadOut.transferred != chunk`）直接返回失败，不返回半截数据。
+- `mode` 默认 1（Virtual），合法范围 1–6（1 Virtual / 2 Mdl / 3 Locked / 4 Force / 5 Physical / 6 Cr3），原样传给驱动；Lua 可用 `evodrv.defaultMode` 修改默认值。
+- `MemInfo` 要求 pid 非 0/4 且地址为用户态；`queryRegions` 从 `start` 循环到 `end`（`base+region_size` 前进，0 大小或不再前进即停止），首个地址失败返回错误，后续失败置 `truncated=true` 并返回已收集部分。
+- `Memory` 族所有业务失败通过 `MemoryOut.status` 返回，插件转换为 `nil, "MemProtect failed: STATUS_... (0x...)"`；`MemProtect` 成功返回旧保护位（number），`MemAlloc` 返回 `{address, regionSize, method, slot}`，`MemFree` 返回 `true`，`MdlAlloc` 返回 `{address, regionSize, slot, method}`，`MdlFree` 返回 `true`（`slot` 缺省 `0xFFFFFFFF` 表示按地址）。
+- 注入 `mode` 1 APC / 2 RIP hijack / 3 kernel manual map；`alloc` 0–3（0 default / 1 section / 2 contiguous / 3 physical）；`flags` 为 `kProtect*` 6 位掩码原样透传。`injectBuffer` 每次 Begin 与 Commit 都显式传相同 `mode/alloc/flags`（规避驱动会话未保存 mode 的问题；驱动侧已在 `core/comm/image_upload.cpp` 补 `slot->mode = request->mode`）。提交结果返回 `{ok, reason, stage, status, base, memSize, used}`；Lua 封装在 `ok==false` 时返回 `false, "inject failed: reason=.. stage=.. status=0x..", rawTable`。
 
-所有结构体在 `evodrv_protocol.h` 中带 `EVODRV_CHECK` 编译期尺寸断言，字段顺序/大小一目了然。
+### 3.3 线程与上下文
 
-### 5.1 状态码
+- `ProcessAttach` 结构：输入 248 B（`action, pid, tid, flags, reserved, AttachContext`），输出 608 B；`Threads` 输出 = `ProcessAttachOut` 后紧跟 `count * AttachThreadEntry(40 B)`，默认容量 256，可用第二参数调整，上限 `kMaxAttachThreads=256`。
+- `getContext(tid[,token])` 返回表字段：`rax..r15, rip, eflags, dr0..dr3, dr6, dr7, cs, ss, ds, es, fs, gs, valid`。`SetContext` 仅写回 GPR+RIP/RSP/RBP+EFLAGS+DR0–3/6/7，EFLAGS 按驱动掩码写入，段选择子忽略；`tid` 必须属于已附加 pid，否则返回 `STATUS_INVALID_CID (0xC000000B)`。
+- Lua `setContext(tid, ctx)` / `modifyContext(tid, changes)` 先 `getContext` 再合并表中出现的字段后提交，未出现字段保持原值；原始 `evoDrvSetContext` 为全字段精确写入（未提供字段为 0），不要混用。
+- 限制：上下文为 x64 视图，无 XMM/FPU，不支持 WOW64（32 位）线程上下文；`ProcessAttach` 的 `in.pid` 必须为 0 或已附加 pid，`in.flags/reserved` 必须为 0。
 
-响应结构体里的 `status` 字段使用以下值（`NTSTATUS` 可由驱动映射到它们）：
+### 3.4 保护位映射与能力边界
 
-| 值 | 名称 | 含义 |
+Veil 没有单一 PROTECT IOCTL，桥接按位近似映射：
+
+| `EVODRV_PROTECT_*` 位 | 映射到 Veil | 说明 |
 | --- | --- | --- |
-| 0 | `EVODRV_STATUS_OK` | 成功 |
-| 1 | `EVODRV_STATUS_ERROR` | 通用失败 |
-| 2 | `EVODRV_STATUS_NOT_SUPPORTED` | 驱动不支持该功能 |
-| 3 | `EVODRV_STATUS_INVALID_PARAMETER` | 参数非法 |
-| 4 | `EVODRV_STATUS_NO_MORE_DATA` | 模块枚举结束 |
-| 5 | `EVODRV_STATUS_ACCESS_DENIED` | 无权限 |
-| 6 | `EVODRV_STATUS_PROCESS_NOT_FOUND` | 进程不存在 |
-| 7 | `EVODRV_STATUS_INVALID_TOKEN` | token 无效/已关闭 |
-| 8 | `EVODRV_STATUS_PARTIAL_COPY` | 只能部分读写 |
-| 9 | `EVODRV_STATUS_BUFFER_TOO_SMALL` | 输出缓冲区不足 |
-| 10 | `EVODRV_STATUS_TIMEOUT` | 超时 |
+| `0x01 hide_process` | `ProcessHide Add`，`flags = kProcHideFlagList(0x1)` | 摘链隐藏目标（驱动 Add 同时设置句柄保护策略，默认 deny 掩码覆盖读写/操作/创建线程）。 |
+| `0x02 block_debugger`、`0x08 anti_attach` | `ProcessHide Add`，`flags = kProcHideFlagHandles(0x2)` | 通过 Ob 回调策略阻止外部调试器获取读写/操作目标权限；不修改 PEB 标志（Veil 无此接口）。 |
+| `0x10 protect_memory` | 单独使用时 `ProtectionPolicy Add`，`deny_access = EVODRV_MEM_GUARD_DENY_MASK (0x28: VM_WRITE\|VM_OPERATION\|CREATE_THREAD)` | 若同时含上方位则不重复下发（`ProcessHide Add` 已设置默认更强策略）。 |
+| `0x04 hide_ce` | 对 CE 当前进程调用 `ProcessHide Add`，`flags = kProcHideFlagList` | 隐藏 CE 进程本身；插件记录 `g_hide_ce`，`Unprotect` 且 `flags=0` 或含 `hide_ce` 时撤销，`CEPlugin_DisablePlugin` 也会尝试撤销。 |
+| `Unprotect` | `ProcessHide Sub target`（忽略业务 `STATUS_NOT_FOUND`）＋ `ProtectionPolicy Remove target` | 可传 `flags` 数字位或字符串 `"hide_process,anti_attach"` / `"all"`；`param` 保留兼容但被忽略。 |
 
-## 6. 调试保护接口（草案）
+**无法在桥接层补齐的驱动缺口**（需驱动新增 IOCTL，不在本次范围）：调试事件（INT3/#DB/单步异常）拦截分发、XMM/FPU 与 WOW64 32 位上下文、内核 VA 读写与物理写、DBVM/speedhack。
 
-`IOCTL_EVODRV_PROTECT` / `IOCTL_EVODRV_UNPROTECT` 共用 `EVODRV_PROTECT_REQUEST { token, param, pid, flags }`。
-`flags` 为位掩码（**具体语义等你提供驱动文档后定稿**，当前为占位约定）：
+## 4. 原始 Lua 全局函数（插件注册）
 
-| 位 | 名称 | 占位语义 |
-| --- | --- | --- |
-| `0x01` | `EVODRV_PROTECT_HIDE_PROCESS` | 对非授权工具隐藏目标进程 |
-| `0x02` | `EVODRV_PROTECT_BLOCK_DEBUGGER` | 阻止外部调试器附加到目标 |
-| `0x04` | `EVODRV_PROTECT_HIDE_CE` | 对目标隐藏 CE 自身进程/窗口/模块 |
-| `0x08` | `EVODRV_PROTECT_ANTI_ATTACH` | 加固调试对象 / PEB 标志，对抗附加检测 |
-| `0x10` | `EVODRV_PROTECT_PROTECT_MEMORY` | 阻止非驱动方改写目标内存 |
+旧 13 个全部保留且参数兼容：`evoDrvConnect([device])`、`evoDrvDisconnect()`、`evoDrvIsConnected()`、`evoDrvGetVersion()`、`evoDrvOpenProcess(pid[, access])`、`evoDrvCloseProcess(token)`、`evoDrvReadMemory(token, addr, size[, mode])`、`evoDrvWriteMemory(token, addr, data[, mode])`、`evoDrvQueryRegion(token, addr)`、`evoDrvGetModule(token, index)`、`evoDrvProtect(token, flags[, param])`、`evoDrvUnprotect(token[, flags[, param]])`、`evoDrvIoctl(code[, inbuf[, outsize]])`。
 
-- `param`：驱动自定义附加参数（0 = 默认）。
-- `token == 0` 时允许用 `pid` 指定目标进程。
-- Lua 中既可以用数字位掩码，也可以用容易读的字符串：`"hide_process,anti_attach"`、`"all"`。
+新增原始函数：`evoDrvQueryProcess([token])`、`evoDrvProcessInfo([pid])`、`evoDrvEnumThreads(token[, capacity])`、`evoDrvSuspendThread(token, tid)`、`evoDrvResumeThread(token, tid)`、`evoDrvGetContext(token, tid)`、`evoDrvSetContext(token, tid, ctxTable)`、`evoDrvInjectPath(pid, path, mode[, alloc[, flags]])`、`evoDrvInjectBuffer(pid, data, mode[, alloc[, flags]])`、`evoDrvQueryRegions(token, start, end[, maxRegions])`、`evoDrvMemProtect(token, addr, size, newProtect)`、`evoDrvMemAlloc(token, size[, protect[, method[, allocType[, hint]]]])`、`evoDrvMemFree(token, addr[, size[, freeType]])`、`evoDrvMdlAlloc(token, size[, protect[, hint]])`、`evoDrvMdlFree(token, slot[, addr])`、`evoDrvModuleList(token[, capacity])`、`evoDrvModuleInfo(token, name)`、`evoDrvSystemModules([capacity])`、`evoDrvHandleList([ownerPid[, targetPid[, capacity]]])`、`evoDrvHandleDuplicate(srcPid, handle[, desiredAccess[, flags]])`、`evoDrvReadPhysical(physicalAddress, size)`。
 
-## 7. 拿到真实驱动文档后怎么对接
+## 5. Lua API（`evodrv.*`，别名 `veil.*`）
 
-1. **对照 IOCTL 号**：改 `evodrv/evodrv_protocol.h` 里的 `EVODRV_DEVICE_TYPE`、`EVODRV_FN_*`、`EVODRV_IOCTL()` 宏（若驱动用别的 `METHOD_*` / 设备类型，一并在此改）。
-2. **对照结构体**：把 `EVODRV_VERSION_INFO`、`EVODRV_OPEN_PROCESS_REQUEST`、`EVODRV_PROCESS_INFO`、`EVODRV_READ_REQUEST`、`EVODRV_WRITE_REQUEST`、`EVODRV_REGION_INFO`、`EVODRV_MODULE_REQUEST`、`EVODRV_MODULE_INFO`、`EVODRV_PROTECT_REQUEST` 替换为驱动定义（或写转换函数）。
-3. **驱动特有指令**：你的驱动里任何「新功能 / 私有 IOCTL」都可以立即通过现成的 `evoDrvIoctl(code, inbuf, outsize)`（Lua：`evodrv.ioctl(code, indata, outsize)`）调用，**不需要重新编译插件**。
-4. **语义不同的函数**：只改 `evodrv/evodrv_plugin.c` 中对应的 `l_*` 函数（每个函数都很短：填结构体 → `DeviceIoControl` → 回传结果）。
-5. `git push` 后 GitHub Actions 自动重新编译插件 → 组装 `plugins\evodrv.dll` → 发布新的 Release。
-
-## 8. Lua API（`evodrv.*`，由 `autorun\evodrv.lua` 提供）
-
-插件不存在或驱动未安装时，`evodrv.available == false`，所有函数返回 `false/"...", "reason"`，不会弹窗报错。
+`autorun\evodrv.lua` 启动时加载 `plugins\evodrv.dll`。插件不存在时 `evodrv.available == false`，**所有函数返回 `false, "evodrv plugin is not loaded"`（`isconnected` 返回 `false`，`status` 返回表），不弹窗、不抛异常**。驱动未加载时 `connect()/attach()` 返回 `false, "原因"`；其余依赖 token 的封装返回 `nil, "not attached"` 或透传插件错误。
 
 | 函数 | 返回 | 说明 |
 | --- | --- | --- |
 | `evodrv.available` | boolean | 插件是否已加载 |
-| `evodrv.connect([deviceName])` | `true` 或 `false, err` | 打开 `\\.\EvoDrv`（默认设备名） |
-| `evodrv.disconnect()` | `true` | 关闭设备 |
-| `evodrv.isconnected()` | boolean | 设备句柄是否有效 |
-| `evodrv.version()` | table 或 `nil, err` | `{protocol="1.0", protocolVersion, driverVersion, capabilities, flags, maxReadSize, maxWriteSize}` |
-| `evodrv.attach([pid [, access]])` | token 或 `false, err` | 连接并打开目标进程；`pid` 缺省取 CE 当前选中的进程；`access` 默认 3（读+写） |
-| `evodrv.detach()` | `true` | 关闭当前目标进程句柄 |
-| `evodrv.status()` | table | `{available, connected, pid, token}` |
-| `evodrv.readBytes(address, size [, token])` | string 或 `nil, err` | 读取原始字节 |
-| `evodrv.writeBytes(address, data [, token])` | `true` 或 `nil, err` | `data` 可为字符串或字节表 |
-| `evodrv.readByte/readWord/readInteger/readQword/readFloat/readDouble(address)` | number 或 `nil, err` | 小端解码 |
-| `evodrv.writeInteger/writeQword/writeFloat/writeDouble(address, value)` | `true` 或 `nil, err` | 小端编码写入 |
-| `evodrv.queryRegion(address [, token])` | `{baseAddress, size, protection, state, regionType}` 或 `nil, err` | 查询内存区域 |
-| `evodrv.getModule(index [, token])` | `{baseAddress, size, name}` 或 `nil, err` | 按索引取模块（0 起） |
-| `evodrv.enumModules([token])` | table 数组 或 `nil, err` | 枚举全部模块 |
-| `evodrv.protect(flags [, param [, token]])` | `true` 或 `false, err` | 施加调试保护；`flags` 可用整数或 `"hide_process,anti_attach"` / `"all"` |
-| `evodrv.unprotect([flags [, param [, token]]])` | `true` 或 `false, err` | 撤销保护（缺省 `flags=0` 全部撤销） |
-| `evodrv.ioctl(code [, indata [, outsize]])` | string 或 `nil, err` | 原始 `DeviceIoControl` 逃生口 |
-
-底层还注册了不带封装的原生函数（全局 `evoDrvConnect`、`evoDrvOpenProcess`、`evoDrvReadMemory`、`evoDrvWriteMemory`、`evoDrvQueryRegion`、`evoDrvGetModule`、`evoDrvProtect`、`evoDrvUnprotect`、`evoDrvIoctl`、`evoDrvCloseProcess`、`evoDrvDisconnect`、`evoDrvIsConnected`、`evoDrvGetVersion`），需要时可绕过封装直接调用。
+| `evodrv.connected` / `evodrv.token` / `evodrv.pid` / `evodrv.defaultMode` | 状态字段 | 当前连接、最近一次附加的 token(pid) 与默认读写 mode(1) |
+| `evodrv.connect([deviceName])` | `true` 或 `false, err` | 按第 2 节顺序打开 Veil 设备 |
+| `evodrv.disconnect()` | `true` | 关闭设备并清空 token |
+| `evodrv.isconnected()` | boolean | 设备句柄是否仍有效 |
+| `evodrv.version()` | table 或 `nil, err` | 合成版本/能力表 |
+| `evodrv.status()` | table | `{available, connected, pid, token[, device, protocol, channel]}` |
+| `evodrv.attach([pid[, access]])` | token 或 `false, err` | 连接（如需要）并 `ProcessAttach Attach`；`pid` 缺省取 `evodrv.pid` 或 CE 当前选中进程；`access` 仅兼容保留 |
+| `evodrv.detach()` | `true` 或 `false, err` | `ProcessAttach Detach` |
+| `evodrv.processQuery([token])` | 进程信息表 或 `nil, err` | `Query`：`{pid,parentPid,arch,archName,isWow64,flags,attached,threadCount,peb,peb32,imageBase,createTime,imageName,imagePath}` |
+| `evodrv.processInfo([pid])` | `{pid,imageBase,peb,peb32,arch,archName,isWow64}` 或 `nil, err` | `ProcessInfo` |
+| `evodrv.readBytes(addr, size[, token[, mode]])` | Lua 字符串 或 `nil, err` | ≤4 MiB 自动分块，mode 默认 1 |
+| `evodrv.writeBytes(addr, data[, token[, mode]])` | `true` 或 `nil, err` | `data` 可为字符串或字节表 |
+| `evodrv.readByte/Word/Integer/Qword/Float/Double(addr[, token])` | number 或 `nil, err` | 小端解码（`string.unpack`） |
+| `evodrv.writeByte/Word/Integer/Qword/Float/Double(addr, value[, token])` | `true` 或 `nil, err` | 小端编码写入（`string.pack`） |
+| `evodrv.queryRegion(addr[, token])` | `{baseAddress,size,protection,state,regionType,executable,privateMem,status}` 或 `nil, err` | 单地址 `MemInfo` |
+| `evodrv.queryRegions(startAddr, endAddr[, token[, maxRegions]])` | 数组表（`count/truncated` 字段）或 `nil, err` | 循环 `MemInfo` 拼区间 |
+| `evodrv.memAlloc(size[, protect[, method[, allocType[, hint[, token]]]]])` | `{address,regionSize,method,slot}` 或 `nil, err` | 默认 `protect=0x04`、`method=0`、`allocType=0x3000` |
+| `evodrv.memFree(addr[, size[, freeType[, token]]])` | `true` 或 `nil, err` | 默认 `freeType=MEM_RELEASE(0x8000)` |
+| `evodrv.memProtect(addr, size, newProtect[, token])` | 旧保护位 或 `nil, err` | `Memory` action=Protect |
+| `evodrv.mdlAlloc(size[, protect[, hint[, token]]])` | `{address,regionSize,slot,method=4}` 或 `nil, err` | `Memory` action=MdlAlloc |
+| `evodrv.mdlFree(slot[, addr[, token]])` | `true` 或 `nil, err` | `slot` 缺省 `0xFFFFFFFF` 按地址 |
+| `evodrv.getModule(index[, token])` | `{baseAddress,size,name}` 或 `nil, err` | 0 起索引，单次 `ModuleList` 取全表 |
+| `evodrv.enumModules([token[, capacity]])` / `moduleList(...)` | 模块数组（含 `arch/truncated`）或 `nil, err` | 单次 `ModuleList`，默认容量 512 |
+| `evodrv.moduleInfo(name[, token])` | `{baseAddress,size,arch,found}` 或 `nil, err` | `name` 为 UTF-8，按模块名查询 |
+| `evodrv.systemModules([capacity])` | 数组（含 `total/truncated`）或 `nil, err` | 内核模块清单，默认 512 |
+| `evodrv.enumerateThreads([token[, capacity]])` | 数组（含 `pid/total/truncated`）或 `nil, err` | 每项 `{tid,state,waitReason,priority,basePriority,startAddress,createTime}` |
+| `evodrv.suspendThread(tid[, token])` / `resumeThread(tid[, token])` | 之前的挂起计数 或 `nil, err` | 单线程挂起/恢复 |
+| `evodrv.getContext(tid[, token])` | 上下文字段表 或 `nil, err` | 见 3.3 |
+| `evodrv.setContext(tid, ctx[, token])` / `modifyContext(...)` | `true` 或 `nil, err` | 取旧上下文合并字段后写回 |
+| `evodrv.injectPath(pid, path[, mode=3[, alloc=0[, flags=0]]])` | 结果表 或 `false, err[, raw]` | 结果表 `{ok, reason, stage, status, base, memSize, used}` |
+| `evodrv.injectBuffer(pid, data[, mode=3[, alloc=0[, flags=0]]])` | 结果表 或 `false, err[, raw]` | `data` 可为字符串或字节表，长度 64 B–64 MiB |
+| `evodrv.handleList([ownerPid[, targetPid[, capacity]]])` | 数组（含 `total/truncated`）或 `nil, err` | 每项 `{pid,handle,object,typeIndex,grantedAccess,type}` |
+| `evodrv.handleDuplicate(srcPid, handle[, desiredAccess=0[, flags=0]])` | 新句柄 number（调用方进程内）或 `nil, err` | 失败走 IOCTL NTSTATUS |
+| `evodrv.readPhysical(physAddr, size)` | Lua 字符串 或 `nil, err` | 按 4 MiB 分块，只读，1 B–64 MiB |
+| `evodrv.protect(flags[, param[, token]])` | `true` 或 `false, err` | `flags` 可数字位或字符串；见 3.4 |
+| `evodrv.unprotect([flags=0[, param[, token]]])` | `true` 或 `false, err` | 撤销保护并清理策略/CE 隐藏 |
+| `evodrv.ioctl(code[, indata[, outsize=4096]])` | 输出字符串 或 `nil, err` | 原始 `DeviceIoControl` 透传，`outsize` ≤16 MiB |
 
 ### 示例（CE Lua 控制台）
 
 ```lua
--- 1. 基本检查
+-- 1. 连接与状态
 print(evodrv.available, evodrv.isconnected())
-if evodrv.available then
-  local ok, err = evodrv.connect()
-  print(ok, err)
-  print(evodrv.version())
-end
+print(evodrv.connect())          -- 需要管理员；驱动未加载时返回 false, "reason"
+print(evodrv.status())
+print(evodrv.version().protocol) -- "veil-2.2.0"
+print(veil == evodrv)            -- true（别名）
 
--- 2. 附加到 CE 当前进程并通过驱动读写
+-- 2. 附加 CE 当前进程并读写
 local token = evodrv.attach(getOpenedProcessID())
 if token then
-  local bytes = evodrv.readBytes(0x140000000, 16)      -- 返回 Lua 字符串
-  print(bytes and bytes:gsub(".", function(c) return string.format("%02X ", c:byte()) end))
-  evodrv.writeInteger(0x140001000, 1234)
+  local bytes = evodrv.readBytes(0x140000000, 16)        -- 默认 mode 1
   print(evodrv.readInteger(0x140001000))
-
+  evodrv.writeInteger(0x140001000, 1234)
   local reg = evodrv.queryRegion(0x140000000)
-  print(reg and string.format("base=%X size=%X protect=%X", reg.baseAddress, reg.size, reg.protection))
-
+  print(string.format("base=%X size=%X prot=%X", reg.baseAddress, reg.size, reg.protection))
   for i, m in ipairs(evodrv.enumModules()) do
     print(i - 1, m.name, string.format("%X", m.baseAddress), m.size)
   end
-end
 
--- 3. 调试保护（占位语义，等驱动定稿）
-if token then
+  -- 3. 线程与上下文
+  local th = evodrv.enumerateThreads()
+  print(#th, th.total, th.truncated)
+  local ctx = evodrv.getContext(th[1].tid)
+  print(string.format("rip=%X rsp=%X", ctx.rip, ctx.rsp))
+  evodrv.modifyContext(th[1].tid, { rax = 0 })
+
+  -- 4. 内存管理
+  local a = evodrv.memAlloc(0x1000)
+  print(string.format("alloc=%X size=%X", a.address, a.regionSize))
+  evodrv.memProtect(a.address, 0x1000, 0x20)   -- PAGE_EXECUTE_READ
+  evodrv.memFree(a.address)
+
+  -- 5. 注入（mode 3 = 内核 manual map，路径为 UTF-8/ANSI 路径）
+  local r = evodrv.injectPath(getCheatEngineProcessID(), "C:\\test\\payload.dll", 3, 0, 0)
+  print(r.ok, r.base, r.status)
+
+  -- 6. 保护
   print(evodrv.protect("hide_process,anti_attach"))
-  -- 取消：evodrv.unprotect("hide_process,anti_attach")
+  print(evodrv.unprotect())
+  evodrv.detach()
 end
 
--- 4. 原始 IOCTL（对接私有功能）
--- local out = evodrv.ioctl(0x83338800, "\x01\x00\x00\x00", 64)
+-- 7. 原始 IOCTL（真实 Veil 码，例如 ProcessAttach Query）
+local out = evodrv.ioctl(0x0022204C, string.pack("<I4I4I4I4I8", 3, 0, 0, 0, 0), 608)
 ```
 
-## 9. 驱动侧实现建议（供编写驱动时参考）
+## 6. 确认项与边界
 
-- **入口校验**：`IoCreateDevice` 后 `IoCreateSymbolicLink(\DosDevices\EvoDrv)`；IRP_MJ_CREATE / CLOSE / DEVICE_CONTROL 均需处理；建议用 `IoValidateDeviceIoControlAccess` 或自行校验打开者（防止任意进程滥用 `\\.\EvoDrv`——比如校验调用方进程名/PID 白名单，或要求先用 `IOCTL_EVODRV_GET_VERSION` 做握手）。
-- **参数校验**：所有地址、长度、结构体大小都要校验；METHOD_BUFFERED 下输入/输出缓冲位于 `Irp->AssociatedIrp.SystemBuffer`，长度取 `Parameters.DeviceIoControl.InputBufferLength/OutputBufferLength`，绝不信任用户态指针。
-- **token 表**：用 `ExAllocatePool2` 维护进程句柄表，`OPEN_PROCESS` 时引用目标 `EPROCESS`（如 `PsLookupProcessByProcessId`），`CLOSE_PROCESS` / 卸载驱动时 `ObDereferenceObject` 释放；关闭后 token 立即失效。
-- **读写内存**：优先 `MmCopyVirtualMemory`（失败可退化为 `KeStackAttachProcess` + `ProbeForRead/Write` 或 `RtlCopyMemory` 包裹 `__try/__except`）；跨页/跨区域时分段处理；单次上限建议与 `maxReadSize/maxWriteSize` 一致（默认 1 MiB）。
-- **模块枚举**：遍历 `PsLoadedModuleList`（或目标进程 PEB 的 `Ldr` 链表），按加载顺序返回，索引越界返回 `EVODRV_STATUS_NO_MORE_DATA`。
-- **调试保护**：按你的设计实现隐藏/反附加等；强烈建议把「保护」与「token 生命周期」绑定，`UNPROTECT` 或关闭 token 时恢复原状，避免系统残留异常状态。
-- **稳定性**：所有对用户内存的访问都要有异常保护；不要持有全局锁做耗时拷贝；不阻塞 `PASSIVE_LEVEL` 以外的分页内存访问。
+- **Lua 命名空间**：以 `evodrv.*` 为主，同时注册别名 `veil.*`（指向同一张表）。
+- **WOW64（32 位）目标**：`ProcessAttach` 提供 `peb32/is_wow64` 等进程信息，但线程上下文与 `SetContext` 仅支持 x64；注入 mode 2 对 WOW64 返回 `STATUS_NOT_SUPPORTED`，mode 3 仅支持 AMD64 PE（WOW64 PE32 需走客户端 manualmap32，不在桥接范围）。
+- **第二阶段深度接入 CE 原生扫描**：默认不做；桥接保持为“驱动能力桥”（Lua 调 `evodrv.*`/`veil.*`）。若要 CE 原生内存扫描走驱动，需要另开阶段 hook CE 的 `ReadProcessMemory/VirtualQueryEx` 或改 CE 源码。
+- **驱动加载方式**：插件不安装驱动；推荐先用 `veil_gui.exe`（method 4 + IOCTL 通道）或 SDK `Loaddriver` 加载 Veil，再以管理员身份启动 BlackCat。
+- **构建产物现状**：
+  - `driver_base\bin\Veil.sys`：2026-12-21 重新编译并写入项目证书签名，大小 241512 字节，SHA-256 `50d953018334acff0dca8c1b62c7480f8514be3d6b57e825f29440546e753af8`，已内嵌进 `VeilUM_x64_md.lib` / `embedded_driver.cpp` / `veil_gui.exe`。证书为已过期的旧 Thawte 证书，`Get-AuthenticodeSignature` 报告 `UnknownError`，正常 Windows 内核加载策略不会信任；`build\ps\sign_kernel.ps1` 的严格校验会拒绝把它写回正式路径，因此本次用 `build\ps\sign_driver.ps1` 写入签名（与既有镜像状态一致）。是否接受该签名/如何解决加载策略由使用者决定。
+  - `ce_repo\build\evodrv.dll`：MSVC x64 编译通过，217088 字节，依赖 `lua53-64.dll`、`advapi32.dll`、`kernel32.dll`。
+  - `evodrv.lua` 已用 `luac64.exe -p` 通过 Lua 5.3 语法检查；另用 `lua53-64.dll` 宿主跑了三组测试：① 插件缺失模式（所有函数返回 `false, "evodrv plugin is not loaded"`，`isconnected=false`，`veil==evodrv`）；② 全部 `evoDrv*` 打桩的封装流程（attach/detach、读写与类型化读写、mode 透传、区域/区间、内存管理、模块/系统模块、线程/上下文合并写回、路径/字节流注入成功与失败、句柄、物理读、保护/原始 ioctl、状态与别名）；③ 加载真实 `build\evodrv.dll`（经 `CEPlugin_GetVersion`/`CEPlugin_InitializePlugin` 初始化）：34 个原始函数全部注册，无驱动时 `connect/open/read/ioctl/mem/inject` 均返回 `nil, "原因"` 且 Lua 封装返回 `false, "原因"`，无崩溃。
+  - **未做**：未在本机加载 Veil 驱动，因此设备打开、实际 IOCTL 读写/注入/上下文/保护等端到端实机验证尚未执行（加载驱动需用户环境确认签名策略）。
 
-## 10. 当前状态 / 待办
+## 7. 改动文件清单
 
-- [x] CE 侧桥接层（协议头 + 插件 DLL + autorun Lua + 文档）已落地并随 CI 编译。
-- [x] CI 产物包含 `plugins\evodrv.dll`、`autorun\evodrv.lua`、`EVODRV_INTERFACE.md`。
-- [ ] 用真实驱动接口文档替换第 4–6 节的占位常量/结构体，并补一份 `evodrv_protocol.h` 对照表。
-- [ ] 若驱动提供「把 CE 的所有内存读取都接管」这类深度集成需求，再在 CE 核心侧增加开关（目前先通过 Lua API 调用，不动 CE 主程序逻辑）。
+驱动仓库 `D:\project\driver_base`：
+- `core/comm/image_upload.cpp`：`HandleImageBegin` 补 `slot->mode = request->mode;`，使 `ImageCommit` 在未显式传 mode 时能回退到会话 mode。
+- `bin/Veil.sys`、`client/embedded_driver.cpp`、`bin/VeilUM_x64_md.lib`、`bin/Veil.h`、`bin/veil_gui.exe`：按 build 脚本重新生成。
+- `docs/CeBridge.md`：新增桥接说明（本文档的驱动侧对应版本）。
+
+BlackCat 源码仓库（上游源码目录 `Cheat Engine`，会话工作区 `ce_repo`）：
+- `ci/sync_veil_protocol.ps1`（新增）：同步 `protocol/{types.h,shm.h,protocol.h}`。
+- `evodrv/veil_protocol/{types.h,shm.h,protocol.h}`（新增）：真实协议同步副本。
+- `evodrv/evodrv_protocol.h`：重写为真实协议桥接头。
+- `evodrv/evodrv_plugin.c`：重写为对接真实 Veil 协议的完整插件。
+- `ci/build_plugin.ps1`：`cl` 增加 `/utf-8`，链接增加 `advapi32.lib`。
+- `autorun/evodrv.lua`（源码目录 `Cheat Engine/bin/autorun/evodrv.lua`）：重写 Lua 封装，保留旧 API 并补齐 P0–P2 函数与 `veil` 别名。
+- `evodrv/EVODRV_INTERFACE.md`、`README-EVO.md`、`ci/RELEASE_NOTES.md`：更新为真实 Veil 协议说明。

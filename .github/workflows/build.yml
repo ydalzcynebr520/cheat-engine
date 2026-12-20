@@ -1,4 +1,4 @@
-name: Build Cheat Engine (EvoDrv Edition)
+name: Build BlackCat (EvoDrv Edition)
 
 on:
   workflow_dispatch:
@@ -14,12 +14,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: evo-build-${{ github.ref }}
+  group: blackcat-build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build-win64:
-    name: Cheat Engine x64 + EvoDrv plugin + clean package
+    name: BlackCat x64 + EvoDrv plugin + clean package
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -27,6 +27,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+
+      - name: Apply BlackCat branding patch
+        shell: pwsh
+        run: ./ci/brand_patch.ps1
 
       - name: Cache Lazarus 2.2.2 (FPC 3.2.2 win64)
         id: lazarus-cache
@@ -58,7 +62,7 @@ jobs:
           $fpc = Get-ChildItem -Path 'C:\lazarus\fpc' -Recurse -Filter 'fpc.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($fpc) { & $fpc.FullName -iV } else { Write-Host 'fpc.exe not found under C:\lazarus\fpc' }
 
-      - name: Build Cheat Engine (Release 64-Bit)
+      - name: Build BlackCat (Release 64-Bit)
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'lazbuild.log'
@@ -66,9 +70,15 @@ jobs:
           $code = $LASTEXITCODE
           Get-Content -LiteralPath $log -Tail 150
           if ($code -ne 0) { throw "lazbuild failed with exit code $code" }
-          $exe = 'Cheat Engine\bin\cheatengine-x86_64.exe'
+          $exe = 'Cheat Engine\bin\blackcat.exe'
           if (-not (Test-Path -LiteralPath $exe)) { throw "Build output missing: $exe" }
-          Get-Item -LiteralPath $exe | Select-Object FullName, Length, LastWriteTime | Format-List
+          $item = Get-Item -LiteralPath $exe
+          $vi = $item.VersionInfo
+          Write-Host ("ProductName={0} | FileDescription={1} | CompanyName={2} | OriginalFilename={3}" -f $vi.ProductName, $vi.FileDescription, $vi.CompanyName, $vi.OriginalFilename)
+          if ($vi.FileDescription -ne 'BlackCat' -or $vi.CompanyName -ne 'BlackCat') {
+            throw 'Version info branding check failed (expected FileDescription/CompanyName = BlackCat)'
+          }
+          $item | Select-Object FullName, Length, LastWriteTime | Format-List
 
       - name: Build EvoDrv plugin (MSVC x64)
         shell: pwsh
@@ -99,8 +109,8 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CheatEngine-Evo-win64
-          path: dist/CheatEngine-Evo-win64.zip
+          name: BlackCat-win64
+          path: dist/BlackCat-win64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -110,14 +120,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = 'dist\CheatEngine-Evo-win64.zip'
+          $zip = 'dist\BlackCat-win64.zip'
           $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           $sizeMB = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 2)
-          $tag = 'evo-' + (Get-Date -Format 'yyyyMMdd') + '-r${{ github.run_number }}'
+          $tag = 'blackcat-' + (Get-Date -Format 'yyyyMMdd') + '-r${{ github.run_number }}'
           $notes = (Get-Content -LiteralPath 'ci\RELEASE_NOTES.md' -Raw).TrimEnd()
           $notes += "`n`n---`n- 构建标签: $tag`n- 提交: ${{ github.sha }}`n- 压缩包大小: $sizeMB MB`n- SHA256: $sha`n"
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
-          gh release create $tag $zip --title "Cheat Engine EvoDrv 定制版 $tag" --notes-file $notesFile --target "$env:GITHUB_SHA"
+          gh release create $tag $zip --title "BlackCat EvoDrv 定制版 $tag" --notes-file $notesFile --target "$env:GITHUB_SHA"
           Write-Host "::notice title=Release::https://github.com/${{ github.repository }}/releases/tag/$tag"
           Write-Host "::notice title=SHA256::$sha"

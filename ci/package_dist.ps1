@@ -1,39 +1,35 @@
 <#
-  package_dist.ps1 - assemble the trimmed "Cheat Engine EvoDrv Edition" package
+  package_dist.ps1 - assemble the trimmed "BlackCat (EvoDrv Edition)" package
 
-  Input : Cheat Engine\bin (after a 64-bit build) + build\evodrv.dll
-  Output: dist\CheatEngine-Evo-win64\...  and  dist\CheatEngine-Evo-win64.zip
+  Input : Cheat Engine\bin (after ci\brand_patch.ps1 + a 64-bit build) + build\evodrv.dll
+  Output: dist\BlackCat-win64\...  and  dist\BlackCat-win64.zip
 
-  What is KEPT (common / needed for a 64-bit Windows debugging workflow):
-    - cheatengine-x86_64.exe + lua53-64.dll (Lua runtime)
+  What is KEPT (common 64-bit Windows debugging workflow, Simplified Chinese only):
+    - blackcat.exe + lua53-64.dll (Lua runtime)
     - main.lua / class.lua / classwrapper.lua / defines.lua (Lua bootstrap)
-    - celua.txt (Lua API help), commonmodulelist.txt, donottrace.txt, overlay.fx
-    - win64\dbghelp.dll, sqlite3.dll, symsrv.dll, symsrv.yes (symbols / pointer scan)
-    - clibs64\lfs.dll (required by autorun:autosave / savesession)
-    - include\ (header set used by {$c} C code and by SpeedhackV3)
-    - plugins\evodrv.dll (our driver bridge) + autorun\evodrv.lua
-    - languages: language.ini + zh_CN + zh_TW + translation files of kept scripts
-    - autorun: only the scripts of kept features (scan/table/debug/Lua/speedhack/...)
+    - commonmodulelist.txt, donottrace.txt, overlay.fx
+    - win64\dbghelp.dll, sqlite3.dll, symsrv.dll, symsrv.yes (symbols / sqlite)
+    - clibs64\lfs.dll (required by autorun scripts)
+    - include\ : only the 6 headers needed by celib.lua / SpeedhackV3.lua ({$c} blocks)
+    - plugins\evodrv.dll + autorun\evodrv.lua (EvoDrv driver bridge)
+    - languages\language.ini (forced zh_CN) + languages\zh_CN\ (blackcat*.po + LCL/script po)
+    - autorun\ : autosave, savesession, SpeedhackV3, evodrv, celib + small helper scripts
+    - docs\EVODRV_INTERFACE.md
 
   What is REMOVED:
     - 32-bit exe / win32 dirs / clibs32 / lua53-32.dll / AVX2 exe (not built at all)
-    - DirectX overlay hooks (CED3D9/10/11Hook*.dll, d3dhook*.dll) -> trainer D3D overlay
-    - libmikmod*.dll (trainer music), libipt-*.dll (Intel PT / Ultimap2)
-    - trainer generator templates (standalonephase1.dat, tiny.dat)
-    - lua_extra\ (standalone lua/luac dev tools), win64\old\ (legacy dbghelp)
-    - autorun scripts: java*, dotnet*, monoscript, ceshare, andtools, babyce,
-      bigendian, emurpm, ultimap2, patchscan, modulelistscan, splitscanintonewtab,
-      affinity, cpuid, luahook, MethodInvokeDialog, versioncheck (update check)
-    - their data folders: autorun\ceshare, autorun\java, autorun\dlls, autorun\forms,
-      autorun\xml, autorun\andtools
-    - languages other than Simplified/Traditional Chinese
+    - DirectX overlay hooks, libmikmod, libipt, trainer templates, lua_extra\, win64\old\
+    - celua.txt (Lua API reference doc), duplicate root-level .po files
+    - autorun scripts for java/dotnet/mono/ceshare/ceshare/patchscan/versioncheck/pseudocode etc.
+    - other languages: only Simplified Chinese (zh_CN) is shipped
+    - unused C headers: include\ keeps only 6 headers for SpeedhackV3 / celib
 #>
 [CmdletBinding()]
 param(
     [string]$BinDir     = 'Cheat Engine\bin',
     [string]$PluginDll  = 'build\evodrv.dll',
     [string]$OutRoot    = 'dist',
-    [string]$Name       = 'CheatEngine-Evo-win64'
+    [string]$Name       = 'BlackCat-win64'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,11 +72,11 @@ function Copy-IntoFromBin {
 }
 
 Write-Host '== root runtime files =='
-Copy-IntoFromBin 'cheatengine-x86_64.exe' -Required
+Copy-IntoFromBin 'blackcat.exe' -Required
 Copy-IntoFromBin 'lua53-64.dll' -Required
 foreach ($f in 'main.lua', 'class.lua', 'classwrapper.lua', 'defines.lua',
-               'celua.txt', 'commonmodulelist.txt', 'donottrace.txt', 'overlay.fx') {
-    Copy-IntoFromBin $f
+               'commonmodulelist.txt', 'donottrace.txt', 'overlay.fx') {
+    Copy-IntoFromBin $f -Required:($f -in 'main.lua', 'class.lua', 'classwrapper.lua', 'defines.lua')
 }
 
 Write-Host '== win64 runtime dlls =='
@@ -91,12 +87,9 @@ foreach ($f in 'dbghelp.dll', 'sqlite3.dll', 'symsrv.dll', 'symsrv.yes') {
 Write-Host '== lua c libraries =='
 Copy-IntoFromBin 'clibs64\lfs.dll'
 
-Write-Host '== C headers (for {$c} blocks / SpeedhackV3) =='
-$incSrc = Join-Path $binFull 'include'
-if (Test-Path -LiteralPath $incSrc -PathType Container) {
-    Copy-Item -LiteralPath $incSrc -Destination (Join-Path $stage 'include') -Recurse -Force
-} else {
-    Write-Host '  [skip] missing: include\'
+Write-Host '== C headers (minimal set for celib.lua / SpeedhackV3.lua) =='
+foreach ($f in '_mingw.h', 'celib.h', 'stdarg.h', 'stddef.h', 'stdint.h', 'vadefs.h') {
+    Copy-IntoFromBin "include\$f" -DestRel "include\$f" -Required:($f -in 'celib.h', 'stddef.h', 'stdint.h')
 }
 
 Write-Host '== EvoDrv plugin =='
@@ -110,36 +103,51 @@ $autorunKeep = @(
     'copytoclipboardastext.lua',
     'evodrv.lua',
     'luasymbols.lua',
-    'pseudocode.lua',
-    'pseudocodediagram.lua',
     'savesession.lua',
     'SpeedhackV3.lua',
     'threadsafegui.lua',
     'Lua files in this folder get executed automatically.txt',
+    'custom\Lua files in this folder get executed automatically as well.txt',
     'images\export128x128.png',
-    'images\import128x128.png',
-    'custom\Lua files in this folder get executed automatically as well.txt'
+    'images\import128x128.png'
 )
 foreach ($f in $autorunKeep) {
-    Copy-IntoFromBin "autorun\$f" -Required:($f -eq 'evodrv.lua')
+    Copy-IntoFromBin "autorun\$f" -Required:($f -in 'evodrv.lua', 'celib.lua', 'SpeedhackV3.lua')
 }
 
-Write-Host '== languages (language.ini + zh_CN + zh_TW) =='
-Copy-IntoFromBin 'languages\language.ini' -Required
-$poSkip = @('CeShare.po', 'java.po', 'monoscript.po', 'patchscan.po', 'VersionCheck.po', 'tutorial-x86_64.po', 'tutorial.po')
-foreach ($lang in 'zh_CN', 'zh_TW') {
-    $langDir = Join-Path $binFull "languages\$lang"
-    if (-not (Test-Path -LiteralPath $langDir -PathType Container)) { Write-Host "  [skip] missing language: $lang"; continue }
-    Get-ChildItem -LiteralPath $langDir -File | Where-Object { $_.Name -notin $poSkip } | ForEach-Object {
-        Copy-Into -Source $_.FullName -DestRel "languages\$lang\$($_.Name)"
+Write-Host '== languages (Simplified Chinese only) =='
+$langOut = Join-Path $stage 'languages'
+New-Item -ItemType Directory -Force -Path $langOut | Out-Null
+# Force Simplified Chinese regardless of the host Windows display language.
+[System.IO.File]::WriteAllText((Join-Path $langOut 'language.ini'),
+    "[Language]`r`nPreferedLanguage=zh_CN`r`n", [System.Text.Encoding]::ASCII)
+
+$langDir = Join-Path $binFull 'languages\zh_CN'
+if (-not (Test-Path -LiteralPath $langDir -PathType Container)) { throw "Missing language dir: $langDir" }
+$poMap = @(
+    @{ Src = 'cheatengine.po';        Dest = 'blackcat.po';        Required = $false },
+    @{ Src = 'cheatengine-x86_64.po'; Dest = 'blackcat-x86_64.po'; Required = $false },
+    @{ Src = 'lclstrconsts.po';       Dest = 'lclstrconsts.po';    Required = $false },
+    @{ Src = 'SaveSessions.po';       Dest = 'SaveSessions.po';    Required = $false }
+)
+$poCopied = 0
+foreach ($m in $poMap) {
+    $src = Join-Path $langDir $m.Src
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        $alt = Join-Path $langDir ($m.Src -replace '^cheatengine', 'blackcat')
+        if (Test-Path -LiteralPath $alt -PathType Leaf) { $src = $alt }
+    }
+    if (Test-Path -LiteralPath $src -PathType Leaf) {
+        Copy-Into -Source $src -DestRel "languages\zh_CN\$($m.Dest)"
+        $poCopied++
+    } elseif ($m.Required) {
+        throw "Required translation missing: $src"
     }
 }
-foreach ($f in 'lclstrconsts.po', 'SaveSessions.po', 'pseudocodediagram.po') {
-    Copy-IntoFromBin "languages\$f"
-}
+if ($poCopied -eq 0) { throw 'No zh_CN translation files were packaged' }
 
 Write-Host '== docs =='
-Copy-Into -Source (Join-Path $repoRoot 'evodrv\EVODRV_INTERFACE.md') -DestRel 'EVODRV_INTERFACE.md' -Required
+Copy-Into -Source (Join-Path $repoRoot 'evodrv\EVODRV_INTERFACE.md') -DestRel 'docs\EVODRV_INTERFACE.md' -Required
 
 # ---------------------------------------------------------------------------
 # Report + zip
