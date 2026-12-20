@@ -334,7 +334,12 @@ $rules = @(
     @('CHEATENGINE-X86_64.EXE',      'BLACKCAT.EXE'),
     @('CHEATENGINE.EXE',             'BLACKCAT.EXE'),
     @('cheatengine-x86_64',          'blackcat-x86_64'),
-    @('cheatengine-i386',            'blackcat-i386')
+    @('cheatengine-i386',            'blackcat-i386'),
+    # strings that upstream splits across adjacent Pascal literals
+    @("'Do you want Cheat '",        "'Do you want BlackCat '"),
+    @("'Engine to try and fill in the most basic types of the struct using the '",
+      "'to try and fill in the most basic types of the struct using the '"),
+    @('Cheatengine is being a fag',  'BlackCat Lua internal error')
 )
 $caseRe = @('cheat engine', 'dark byte')
 $icOpt = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
