@@ -1,5 +1,18 @@
+; EvoDrv CE plugin exports.
+;
+; The plugin source is compiled as C++ (/TP) because Cheat Engine's x64
+; import library (plugin\lua53-64.lib) only exposes C++-mangled Lua symbols
+; and the bundled plugin\lua.h has no extern "C" wrapper.  As a consequence
+; the CEPlugin_* entry points are C++-mangled inside evodrv_plugin.obj, so the
+; .def file maps the plain names (the ones Cheat Engine looks up with
+; GetProcAddress) onto their decorated symbols.
+;
+; If the MSVC mangling ever changes, the linker error LNK2001 names the
+; expected decorated symbol; update the right-hand sides below accordingly.
+; (Current mangling, MSVC x64: BOOL __stdcall f(PPluginVersion, int) etc.)
+
 LIBRARY EvoDrv
 EXPORTS
-    CEPlugin_GetVersion        @1
-    CEPlugin_InitializePlugin  @2
-    CEPlugin_DisablePlugin     @3
+    CEPlugin_GetVersion        = ?CEPlugin_GetVersion@@YAHPEAU_PluginVersion@@H@Z @1
+    CEPlugin_InitializePlugin  = ?CEPlugin_InitializePlugin@@YAHPEAU_ExportedFunctions@@H@Z @2
+    CEPlugin_DisablePlugin     = ?CEPlugin_DisablePlugin@@YAHXZ @3

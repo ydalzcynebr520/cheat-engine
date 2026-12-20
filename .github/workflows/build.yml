@@ -71,8 +71,26 @@ jobs:
           Get-Item -LiteralPath $exe | Select-Object FullName, Length, LastWriteTime | Format-List
 
       - name: Build EvoDrv plugin (MSVC x64)
-        shell: cmd
-        run: ci\build_plugin.cmd
+        shell: pwsh
+        run: |
+          $lines = New-Object System.Collections.Generic.List[string]
+          $failed = $false
+          try {
+            & ./ci/build_plugin.ps1 2>&1 | ForEach-Object { $s = "$_"; Write-Host $s; $lines.Add($s) }
+            if (-not $?) { $failed = $true }
+          } catch {
+            $failed = $true
+            $msg = "EXCEPTION: $($_.Exception.Message)"
+            Write-Host $msg
+            $lines.Add($msg)
+          }
+          if ($failed -or -not (Test-Path -LiteralPath 'build\evodrv.dll')) {
+            $tail = ($lines | Select-Object -Last 120) -join "`n"
+            $md = '### EvoDrv plugin build failed' + "`n`n" + '```text' + "`n" + $tail + "`n" + '```' + "`n"
+            $md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            throw 'EvoDrv plugin build failed'
+          }
+          Get-Item -LiteralPath 'build\evodrv.dll' | Select-Object FullName, Length | Format-List
 
       - name: Package clean distribution
         shell: pwsh
